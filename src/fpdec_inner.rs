@@ -191,6 +191,34 @@ pub trait FpdecInner:
         self.do_rounding_div(b, rounding)
     }
 
+    #[doc(hidden)]
+    #[inline]
+    fn div_rem_exp(self, i: usize) -> Option<(Self, Self, Self)> {
+        let exp = Self::get_exp(i)?;
+        Some((self / exp, self % exp, exp))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    fn strip_trailing_zeros(self) -> (Self, usize) {
+        let mut zeros = 0;
+        let mut n = self;
+        while (n % Self::TEN).is_zero() {
+            n = n / Self::TEN;
+            zeros += 1;
+        }
+        (n, zeros)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    fn dump_digits(self, buf: &mut [MaybeUninit<u8>]) -> usize
+    where
+        Self: AsPrimitive<u8> + AsPrimitive<usize>,
+    {
+        dump_single(self, buf)
+    }
+
     fn do_rounding_div(self, b: Self, rounding: Rounding) -> Option<Self> {
         let q = self.checked_div(&b)?;
         let remain = self % b;
@@ -392,15 +420,15 @@ where
             offset = pad_zeros((-scale) as usize, &mut buf[..offset]);
         }
 
-        return dump_single(uns, &mut buf[..offset]);
+        return uns.dump_digits(&mut buf[..offset]);
     }
 
     // now, scale > 0
     let scale = scale as usize;
 
     // calculate integer and fraction parts
-    let (int, frac, exp) = match I::get_exp(scale) {
-        Some(exp) => (uns / exp, uns % exp, Some(exp)),
+    let (int, frac, exp) = match uns.div_rem_exp(scale) {
+        Some((q, r, exp)) => (q, r, Some(exp)),
         None => (I::ZERO, uns, None),
     };
 
@@ -408,19 +436,11 @@ where
         // no precition set, remove fraction tailing zeros
         None => {
             if frac.is_zero() {
-                return dump_single(int, buf);
+                return int.dump_digits(buf);
             }
 
             // remove fraction tailing zeros
-            let (frac, zeros) = {
-                let mut zeros = 0;
-                let mut n = frac;
-                while (n % I::TEN).is_zero() {
-                    n = n / I::TEN;
-                    zeros += 1;
-                }
-                (n, zeros)
-            };
+            let (frac, zeros) = frac.strip_trailing_zeros();
 
             dump_decimal(int, frac, scale - zeros, buf)
         }
@@ -429,12 +449,12 @@ where
         Some(0) => match exp {
             Some(exp) => {
                 if frac.saturating_add(frac) >= exp {
-                    dump_single(int + I::ONE, buf)
+                    (int + I::ONE).dump_digits(buf)
                 } else {
-                    dump_single(int, buf)
+                    int.dump_digits(buf)
                 }
             }
-            None => dump_single(I::ZERO, buf),
+            None => I::ZERO.dump_digits(buf),
         },
 
         // set precision > 0
@@ -474,29 +494,29 @@ fn dump_decimal<I>(int: I, frac: I, scale: usize, buf: &mut [MaybeUninit<u8>]) -
 where
     I: FpdecInner + AsPrimitive<u8> + AsPrimitive<usize>,
 {
-    let mut offset = dump_single(frac, buf);
+    let mut offset = frac.dump_digits(buf);
 
     offset = pad_zeros(scale - (buf.len() - offset), &mut buf[..offset]);
 
     offset -= 1;
     buf[offset].write(b'.');
 
-    dump_single(int, &mut buf[..offset])
+    int.dump_digits(&mut buf[..offset])
 }
+
+pub(crate) static DECIMAL_PAIRS: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
 
 // dump a single integer number
 // This is much faster than using integers' Display.
-fn dump_single<I>(n: I, buf: &mut [MaybeUninit<u8>]) -> usize
+pub(crate) fn dump_single<I>(n: I, buf: &mut [MaybeUninit<u8>]) -> usize
 where
     I: FpdecInner + AsPrimitive<u8> + AsPrimitive<usize>,
 {
-    static DECIMAL_PAIRS: &[u8; 200] = b"\
-        0001020304050607080910111213141516171819\
-        2021222324252627282930313233343536373839\
-        4041424344454647484950515253545556575859\
-        6061626364656667686970717273747576777879\
-        8081828384858687888990919293949596979899";
-
     let mut offset = buf.len();
     let mut remain = n;
 
@@ -506,7 +526,7 @@ where
 
         let pair: usize = (remain % I::HUNDRED).as_();
         remain = remain / I::HUNDRED;
-        buf[offset + 0].write(DECIMAL_PAIRS[pair * 2 + 0]);
+        buf[offset].write(DECIMAL_PAIRS[pair * 2]);
         buf[offset + 1].write(DECIMAL_PAIRS[pair * 2 + 1]);
     }
 
@@ -860,5 +880,92 @@ mod tests {
         assert_eq!(199_u32.rounding_div(100_u32, Rounding::Round).unwrap(), 2);
         assert_eq!(149_u32.rounding_div(100_u32, Rounding::Round).unwrap(), 1);
         assert_eq!(150_u32.rounding_div(100_u32, Rounding::Round).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_format_u128_i128_boundaries() {
+        // Verify u128/i128 formatting around 10^19, u64::MAX, 10^38, and MAX/MIN boundaries.
+        let pow19: u128 = 10_000_000_000_000_000_000;
+        let pow38: u128 = pow19 * pow19;
+        let u_vals: &[u128] = &[
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            u64::MAX as u128 - 1,
+            u64::MAX as u128,
+            u64::MAX as u128 + 1,
+            pow19 - 1,
+            pow19,
+            pow19 + 1,
+            2 * pow19,
+            pow38,
+            2 * pow38,
+            3 * pow38,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for &n in u_vals {
+            let ts = TestFmt { n, scale: 0 };
+            assert_eq!(std::format!("{ts}"), std::format!("{n}"));
+            for scale in [-2, 1, 8, 18, 19, 20, 38, 40] {
+                let ts = TestFmt { n, scale };
+                let out = std::format!("{ts}");
+                assert_eq!(
+                    u128::try_from_str(&out, scale),
+                    Ok(n),
+                    "n={n}, scale={scale}, out={out}"
+                );
+            }
+        }
+        // Trailing zeros of every length 0..=38 for u128 and i128.
+        for tz in 0..=38u32 {
+            let n = 123_u128.saturating_mul(10_u128.pow(tz));
+            let ts = TestFmt { n, scale: 38 };
+            let out = std::format!("{ts}");
+            assert_eq!(
+                u128::try_from_str(&out, 38),
+                Ok(n),
+                "tz={tz}, n={n}, out={out}"
+            );
+            assert!(
+                !out.contains('.') || !out.ends_with('0'),
+                "trailing zero leaked: {out}"
+            );
+
+            if let Ok(ni) = i128::try_from(n) {
+                let tsi = TestFmt { n: -ni, scale: 38 };
+                let outi = std::format!("{tsi}");
+                assert_eq!(
+                    i128::try_from_str(&outi, 38),
+                    Ok(-ni),
+                    "tz={tz}, ni={ni}, out={outi}"
+                );
+            }
+        }
+        // Special scale > 38 with 3*10^38 (exact multiple of 10^38 exceeding u64::MAX after /10^19).
+        let big_zero = TestFmt {
+            n: 3 * pow38,
+            scale: 40,
+        };
+        assert_eq!(std::format!("{big_zero}"), "0.03");
+        let min_i128 = TestFmt {
+            n: i128::MIN,
+            scale: 19,
+        };
+        assert_eq!(
+            std::format!("{min_i128}"),
+            "-17014118346046923173.1687303715884105728"
+        );
+        let max_u128 = TestFmt {
+            n: u128::MAX,
+            scale: 19,
+        };
+        assert_eq!(
+            std::format!("{max_u128}"),
+            "34028236692093846346.3374607431768211455"
+        );
     }
 }

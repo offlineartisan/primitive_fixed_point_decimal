@@ -267,6 +267,17 @@ impl FpdecInner for u64 {
             bit64::div_double(divident, i as u32).map(|(q, _r)| q)
         }
     }
+
+    #[inline]
+    fn div_rem_exp(self, i: usize) -> Option<(Self, Self, Self)> {
+        if i == 0 {
+            return Some((self, 0, 1));
+        }
+        let exp = Self::get_exp(i)?;
+        // SAFETY: i != 0 checked above; i <= 19 checked by get_exp().
+        let q = unsafe { bit64::unchecked_div_single(self, i as u32) };
+        Some((q, self - q * exp, exp))
+    }
 }
 
 #[cfg(test)]
